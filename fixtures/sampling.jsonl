@@ -1,0 +1,3 @@
+# Offline fixture for `anna-app executa dev --mock-sampling`.
+# The CLI matches the first sampling/createMessage entry and returns its result.
+{"ns":"sampling","method":"createMessage","match":{"contentIncludes":"Fix the login bug"},"result":{"role":"assistant","content":{"type":"text","text":"Fix the login issue and prepare a clear workshop outline."},"model":"mini-notes-fixture","stopReason":"endTurn","usage":{"inputTokens":48,"outputTokens":11}}}

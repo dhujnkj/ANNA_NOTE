@@ -1,0 +1,193 @@
+name: Test and release Executa binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.26.5"
+  NODE_VERSION: "24"
+  TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    name: Build and protocol tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must be v-prefixed SemVer, got: $TAG_NAME" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${TAG_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: executas/mini-notes-summarizer/go.mod
+
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx anna-app validate --strict
+      - run: go -C executas/mini-notes-summarizer test -race ./...
+      - run: go -C executas/mini-notes-summarizer vet ./...
+
+      - name: Build runner-native Executa
+        run: |
+          mkdir -p .smoke
+          go -C executas/mini-notes-summarizer build -trimpath \
+            -ldflags "-X example.com/anna-mini-notes-summarizer/internal/contract.Version=$RELEASE_VERSION" \
+            -o ../../.smoke/mini-notes-summarizer ./cmd/mini-notes-summarizer
+
+      - name: Full reverse-RPC protocol smoke
+        env:
+          MINI_NOTES_EXECUTABLE: .smoke/mini-notes-summarizer
+        run: npm run test:protocol
+
+      - name: Anna CLI mock-sampling smoke
+        run: npm run test:mock-sampling
+
+  build-assets:
+    name: Package ${{ matrix.platform }}
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            archive: mini-notes-summarizer-darwin-arm64.tar.gz
+          - platform: darwin-x86_64
+            goos: darwin
+            goarch: amd64
+            archive: mini-notes-summarizer-darwin-x86_64.tar.gz
+          - platform: windows-x86_64
+            goos: windows
+            goarch: amd64
+            archive: mini-notes-summarizer-windows-x86_64.zip
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must be v-prefixed SemVer, got: $TAG_NAME" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${TAG_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: executas/mini-notes-summarizer/go.mod
+
+      - name: Build archive
+        run: >-
+          go -C executas/mini-notes-summarizer run ./cmd/package
+          --output ../../release
+          --goos ${{ matrix.goos }}
+          --goarch ${{ matrix.goarch }}
+          --platform ${{ matrix.platform }}
+          --version $RELEASE_VERSION
+
+      - name: Verify archive layout
+        run: node scripts/verify-archive.mjs release --version "$RELEASE_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release/${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release assets
+    needs: [test, build-assets]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must be v-prefixed SemVer, got: $TAG_NAME" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${TAG_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify complete release set
+        run: node scripts/verify-archive.mjs release --require-all --version "$RELEASE_VERSION"
+
+      - name: Bind tag to the workflow commit
+        shell: bash
+        run: |
+          git fetch --force --tags origin
+          if git show-ref --verify --quiet "refs/tags/$TAG_NAME"; then
+            tag_commit="$(git rev-list -n 1 "$TAG_NAME")"
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag $TAG_NAME points to $tag_commit, but this workflow built $GITHUB_SHA" >&2
+              exit 1
+            fi
+          else
+            git tag "$TAG_NAME" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG_NAME"
+          fi
+
+      - name: Create or reuse release
+        shell: bash
+        run: |
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --verify-tag --title "$TAG_NAME" --generate-notes
+          fi
+
+      - name: Upload all release assets
+        shell: bash
+        run: gh release upload "$TAG_NAME" release/* --clobber

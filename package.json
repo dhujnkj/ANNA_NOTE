@@ -1,0 +1,31 @@
+{
+  "name": "anna-mini-notes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "validate": "npm run build && anna-app validate --strict",
+    "dev:harness": "npm run build && anna-app dev --no-llm",
+    "test:protocol": "node scripts/protocol-smoke.mjs",
+    "test:mock-sampling": "node scripts/mock-sampling.mjs",
+    "package:local": "go -C executas/mini-notes-summarizer run ./cmd/package --output ../../release",
+    "verify:archives": "node scripts/verify-archive.mjs release"
+  },
+  "dependencies": {
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@anna-ai/cli": "0.1.45",
+    "@types/node": "26.1.2",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.4",
+    "@vitejs/plugin-react": "6.0.5",
+    "typescript": "7.0.2",
+    "vite": "8.2.1",
+    "vitest": "4.1.10"
+  }
+}
